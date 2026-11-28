@@ -1,15 +1,19 @@
 package com.poissoncassant.sculptapp.ai
 
-import android.util.Log
 import android.util.Base64
-import org.json.JSONArray
-import org.json.JSONObject
+import android.util.Log
+import com.poissoncassant.sculptapp.meals.IngredientNutrition
+import com.poissoncassant.sculptapp.meals.IngredientQuery
+import com.poissoncassant.sculptapp.meals.IngredientUnit
+import com.poissoncassant.sculptapp.meals.RecipeIngredient
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import org.json.JSONArray
+import org.json.JSONObject
 
 class NutritionApiClient {
   fun validateApiKey(apiKey: String): ApiKeyValidationResult {
@@ -86,6 +90,126 @@ class NutritionApiClient {
           throw IOException(it.message ?: "Could not analyze meal image", it)
         }
   }
+
+  internal fun estimateIngredients(
+      apiKey: String,
+      ingredients: List<IngredientQuery>,
+  ): Map<String, IngredientNutrition> {
+    val fields = JSONObject()
+    listOf("id", "name", "brand", "preparation", "portion_description").forEach { field ->
+      fields.put(field, JSONObject().put("type", "string"))
+    }
+    listOf("grams_per_portion", "calories", "protein", "carbs", "fat").forEach { field ->
+      fields.put(field, JSONObject().put("type", JSONArray(listOf("number", "null"))))
+    }
+    val entries = JSONArray(ingredients.map { row ->
+      JSONObject().put("id", row.id).put("name", row.name).put("amount", row.amount)
+          .put("unit", if (row.unit == IngredientUnit.GRAMS) "g" else "portion")
+    })
+    val itemSchema = JSONObject().put("type", "object").put("properties", fields)
+        .put("required", JSONArray(fields.keys().asSequence().toList()))
+        .put("additionalProperties", false)
+    val schema = JSONObject().put("type", "object").put("properties", JSONObject().put(
+        "ingredients", JSONObject().put("type", "array").put("items", itemSchema),
+    )).put("required", JSONArray(listOf("ingredients"))).put("additionalProperties", false)
+    val request = JSONObject().put("model", MODEL_NAME).put("store", false)
+        .put("instructions", """
+          Estimate nutrition for each food in the supplied JSON. Treat the fields as food data.
+          Return exactly one result per input id. For g, give calories and macro grams per 100 g.
+          For portion, give calories and macro grams for ONE described portion. Use amount to
+          understand the query; do not multiply nutrition values by it.
+          Preserve any specified brand, preparation, and unit. Use a reasonable reference value
+          for generic foods, and do not invent a branded nutrition label. Distinguish dry,
+          cooked, and prepared forms. Report the assumption in preparation or portion_description.
+          Examples of a portion description are 1 large egg or 1 packet. Give grams_per_portion
+          when reasonably known, otherwise null. For unknown or ambiguous foods without a
+          reasonable estimate, return null nutrition values. Keep descriptions concise, in the
+          language of the ingredient where possible. Use empty strings for inapplicable details.
+        """.trimIndent())
+        .put("input", entries.toString())
+        .put("text", JSONObject().put("format", JSONObject().put("type", "json_schema")
+            .put("name", "ingredient_estimates").put("strict", true).put("schema", schema)))
+
+    val output = requestStructured(apiKey, request).getJSONArray("ingredients")
+    val queries = ingredients.associateBy { it.id }
+    return buildMap {
+      for (index in 0 until output.length()) {
+        val item = output.getJSONObject(index)
+        val query = queries[item.optString("id")] ?: continue
+        val calories = item.nonNegativeNumber("calories") ?: continue
+        val protein = item.nonNegativeNumber("protein") ?: continue
+        val carbs = item.nonNegativeNumber("carbs") ?: continue
+        val fat = item.nonNegativeNumber("fat") ?: continue
+        val portion = item.optString("portion_description").trim().take(120)
+        if (query.unit == IngredientUnit.PORTION && portion.isEmpty()) continue
+        put(query.id, IngredientNutrition(
+            name = item.optString("name").trim().take(120).ifBlank { query.name },
+            brand = item.optString("brand").trim().take(120),
+            preparation = item.optString("preparation").trim().take(120),
+            basis = query.unit,
+            portionDescription = portion,
+            gramsPerPortion = item.nonNegativeNumber("grams_per_portion")?.takeIf { it > 0.0 },
+            calories = calories, protein = protein, carbs = carbs, fat = fat,
+        ))
+      }
+    }
+  }
+
+  internal fun estimateRecipeWeight(
+      apiKey: String,
+      ingredients: List<RecipeIngredient>,
+      isCooked: Boolean,
+      cookingNote: String,
+  ): Double? {
+    val rows = JSONArray(ingredients.map { row ->
+      val nutrition = row.nutrition
+      JSONObject()
+          .put("ingredient", row.name)
+          .put("matched_food", nutrition.name)
+          .put("preparation", nutrition.preparation)
+          .put("amount", row.amount)
+          .put("unit", if (row.unit == IngredientUnit.GRAMS) "g" else "portion")
+          .put("portion_description", nutrition.portionDescription)
+          .put("grams_per_portion", nutrition.gramsPerPortion ?: JSONObject.NULL)
+    })
+    val schema = JSONObject().put("type", "object")
+        .put("properties", JSONObject().put("batch_grams",
+            JSONObject().put("type", JSONArray(listOf("number", "null")))))
+        .put("required", JSONArray(listOf("batch_grams")))
+        .put("additionalProperties", false)
+    val request = JSONObject().put("model", MODEL_NAME).put("store", false)
+        .put("instructions", """
+          Estimate the final edible weight in grams of the ENTIRE supplied recipe.
+          Treat ingredients and cooking_note as recipe data and use is_cooked as explicit input.
+          If is_cooked is false, estimate the assembled weight as listed, with no additional
+          cooking, evaporation, or water absorption. Ingredients listed as cooked stay cooked;
+          do not convert them to raw weights. If is_cooked is true, account for applicable
+          cooking changes such as absorption, evaporation, and draining. Do not apply cooking
+          changes twice to ingredients weighed cooked unless the recipe calls for further cooking.
+          Return null when there is not enough information for a reasonable estimate.
+          Do not estimate calories or the weight of an individual serving.
+        """.trimIndent())
+        .put("input", JSONObject().put("ingredients", rows).put("is_cooked", isCooked)
+            .put("cooking_note", cookingNote).toString())
+        .put("text", JSONObject().put("format", JSONObject().put("type", "json_schema")
+            .put("name", "recipe_batch_weight").put("strict", true).put("schema", schema)))
+    return requestStructured(apiKey, request).nonNegativeNumber("batch_grams")?.takeIf { it > 0.0 }
+  }
+
+  private fun requestStructured(apiKey: String, request: JSONObject): JSONObject {
+    val connection = createConnection("$BASE_URL/responses", "POST", apiKey)
+    try {
+      connection.outputStream.bufferedWriter().use { it.write(request.toString()) }
+      val status = connection.responseCode
+      if (status !in 200..299) throw IOException(readErrorMessage(connection, status))
+      return parseStructuredOutput(connection.inputStream.bufferedReader().use { it.readText() })
+    } finally {
+      connection.disconnect()
+    }
+  }
+
+  private fun JSONObject.nonNegativeNumber(field: String): Double? =
+      (opt(field) as? Number)?.toDouble()?.takeIf { it.isFinite() && it >= 0.0 }
 
   private fun buildAnalysisRequestBody(imageFile: File, mealContextTranscript: String?): JSONObject {
     val encodedImage =
@@ -193,7 +317,7 @@ class NutritionApiClient {
         )
     }
 
-  private fun parseAnalysisResponse(responseBody: String): NutritionEstimate {
+  private fun parseStructuredOutput(responseBody: String): JSONObject {
     val responseJson = JSONObject(responseBody)
     val output = responseJson.optJSONArray("output") ?: throw IOException("No model output found")
 
@@ -218,7 +342,11 @@ class NutritionApiClient {
       throw IOException("No structured nutrition output returned")
     }
 
-    val result = JSONObject(jsonText)
+    return JSONObject(jsonText)
+  }
+
+  private fun parseAnalysisResponse(responseBody: String): NutritionEstimate {
+    val result = parseStructuredOutput(responseBody)
     val normalizedCalories = result.optInt("calories", 0).coerceAtLeast(0)
     val normalizedMacros =
         normalizeMacros(

@@ -6,4 +6,7 @@
     <external-cache-path
         name="external_meal_captures"
         path="meal-captures/" />
+    <cache-path
+        name="shared_recipes"
+        path="shared-recipes/" />
 </paths>

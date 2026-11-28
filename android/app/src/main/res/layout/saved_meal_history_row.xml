@@ -24,7 +24,15 @@
         android:scaleType="center"
         android:src="@drawable/ic_saved_meal_edit" />
 
-    <CheckBox
+    <ImageButton
+        android:id="@+id/saved_meal_row_delete"
+        android:layout_width="48dp"
+        android:layout_height="48dp"
+        android:background="?android:attr/selectableItemBackgroundBorderless"
+        android:scaleType="center"
+        android:src="@drawable/ic_ingredient_delete" />
+
+    <RadioButton
         android:id="@+id/saved_meal_row_selected"
         android:layout_width="wrap_content"
         android:layout_height="48dp"

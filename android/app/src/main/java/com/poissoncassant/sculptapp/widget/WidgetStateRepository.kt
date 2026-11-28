@@ -2,7 +2,11 @@ package com.poissoncassant.sculptapp.widget
 
 import android.content.Context
 import android.util.Log
+import com.poissoncassant.sculptapp.R
 import com.poissoncassant.sculptapp.config.AppConfigRepository
+import com.poissoncassant.sculptapp.meals.CookedYield
+import com.poissoncassant.sculptapp.meals.IngredientNutrition
+import com.poissoncassant.sculptapp.meals.RecipePortionUnit
 import com.poissoncassant.sculptapp.meals.SavedMeal
 import com.poissoncassant.sculptapp.steps.StepRefreshCoordinator
 import com.poissoncassant.sculptapp.steps.StepTrackingRepository
@@ -248,91 +252,134 @@ class WidgetStateRepository(context: Context) {
     ))
   }
 
-  fun readSavedMeals(): List<SavedMeal> {
+  internal fun readSavedMeals(): List<SavedMeal> {
     val entries = readSavedMealEntries()
-    return List(entries.length()) { index ->
-      val entry = entries.getJSONObject(index)
-      SavedMeal(
-          id = entry.getString("id"),
-          name = entry.getString("name"),
-          calories = entry.getInt("calories"),
-          proteinGrams = entry.getInt("proteinGrams"),
-          carbsGrams = entry.getInt("carbsGrams"),
-          fatGrams = entry.getInt("fatGrams"),
-      )
+    return List(entries.length()) { SavedMeal.fromJson(entries.getJSONObject(it)) }
+  }
+
+  internal fun importSavedMeal(meal: SavedMeal) = synchronized(preferences) {
+    val entries = readSavedMealEntries().put(meal.toJson())
+    preferences.edit().putString(KEY_SAVED_MEALS, entries.toString()).apply()
+  }
+
+  internal fun readValidatedIngredients(): List<IngredientNutrition> {
+    val entries = JSONArray(preferences.getString(KEY_VALIDATED_INGREDIENTS, "[]") ?: "[]")
+    return List(entries.length()) { IngredientNutrition.fromJson(entries.getJSONObject(it)) }
+  }
+
+  internal fun saveAndLogCustomMeal(
+      meal: SavedMeal,
+      profiles: List<IngredientNutrition>,
+      eaten: Double?,
+  ): Boolean = synchronized(preferences) {
+    val serving = meal.forLogging(eaten) ?: return@synchronized false
+    if (meal.name.isBlank()) {
+      return@synchronized logSavedMeal(serving.copy(name = appContext.getString(R.string.widget_custom_meal)))
     }
+    val entries = readSavedMealEntries().put(meal.toJson())
+    logSavedMeal(serving, entries, updatedIngredients(profiles))
   }
 
-  fun saveAndLogCustomMeal(meal: SavedMeal): Boolean = synchronized(preferences) {
-    val entries = readSavedMealEntries().put(savedMealEntry(meal))
-    logSavedMeals(meal.name, listOf(meal), entries)
-  }
+  internal fun updateSavedMeal(meal: SavedMeal, profiles: List<IngredientNutrition>): Boolean =
+      changeSavedMeal(meal.id, meal, profiles)
 
-  fun updateSavedMeal(meal: SavedMeal): Boolean =
-      changeSavedMeal(meal.id) { entries, index -> entries.put(index, savedMealEntry(meal)) }
+  fun deleteSavedMeal(id: String): Boolean = changeSavedMeal(id, null)
 
-  fun deleteSavedMeal(id: String): Boolean =
-      changeSavedMeal(id) { entries, index -> entries.remove(index) }
-
-  private fun changeSavedMeal(id: String, change: (JSONArray, Int) -> Unit): Boolean =
+  private fun changeSavedMeal(
+      id: String,
+      replacement: SavedMeal?,
+      profiles: List<IngredientNutrition> = emptyList(),
+  ): Boolean =
       synchronized(preferences) {
         val entries = readSavedMealEntries()
         val index = (0 until entries.length()).firstOrNull { entries.getJSONObject(it).getString("id") == id }
             ?: return@synchronized false
-        change(entries, index)
-        preferences.edit().putString(KEY_SAVED_MEALS, entries.toString()).apply()
+        val editor = preferences.edit()
+        if (replacement == null) {
+          entries.remove(index)
+        } else {
+          entries.put(index, replacement.toJson())
+          updatedIngredients(profiles)?.let { editor.putString(KEY_VALIDATED_INGREDIENTS, it) }
+        }
+        editor.putString(KEY_SAVED_MEALS, entries.toString()).apply()
         true
       }
 
-  private fun savedMealEntry(meal: SavedMeal): JSONObject =
-      JSONObject()
-          .put("id", meal.id)
-          .put("name", meal.name)
-          .put("calories", meal.calories)
-          .put("proteinGrams", meal.proteinGrams)
-          .put("carbsGrams", meal.carbsGrams)
-          .put("fatGrams", meal.fatGrams)
-
-  fun logSavedSelection(ids: Set<String>, mealName: String): Boolean = synchronized(preferences) {
-    val meals = readSavedMeals().filter { it.id in ids }
-    if (meals.isEmpty() || meals.size != ids.size) return@synchronized false
-    logSavedMeals(meals.singleOrNull()?.name ?: mealName, meals)
+  private fun updatedIngredients(profiles: List<IngredientNutrition>): String? {
+    if (profiles.isEmpty()) return null
+    val validated = readValidatedIngredients().associateBy { it.id }.toMutableMap()
+    profiles.forEach { profile ->
+      if (profile.id in validated || validated.values.none { it.copy(id = profile.id) == profile }) {
+        validated[profile.id] = profile
+      }
+    }
+    return JSONArray(validated.values.map { it.toJson() }).toString()
   }
 
-  private fun readSavedMealEntries(): JSONArray =
-      JSONArray(preferences.getString(KEY_SAVED_MEALS, "[]") ?: "[]")
+  internal fun cacheCookedYield(original: SavedMeal, grams: Double): SavedMeal? =
+      synchronized(preferences) {
+        val current = readSavedMeals().firstOrNull { it.id == original.id } ?: return@synchronized null
+        if (current.ingredients != original.ingredients || current.isCooked != original.isCooked ||
+            current.cookingNote != original.cookingNote) return@synchronized null
+        if (current.cookedYield != null) return@synchronized current
+        val updated = current.copy(cookedYield = CookedYield(grams, original.cookingNote, original.isCooked))
+        updated.takeIf { updateSavedMeal(it, emptyList()) }
+      }
 
-  private fun logSavedMeals(
-      name: String,
-      meals: List<SavedMeal>,
+  internal fun logSavedSelection(id: String, eaten: Double, unit: RecipePortionUnit): Boolean =
+      synchronized(preferences) {
+        val meal = readSavedMeals().firstOrNull { it.id == id } ?: return@synchronized false
+        val serving = meal.forLogging(eaten, unit) ?: return@synchronized false
+        logSavedMeal(serving)
+      }
+
+  private fun readSavedMealEntries(): JSONArray = synchronized(preferences) {
+    val entries = JSONArray(preferences.getString(KEY_SAVED_MEALS, "[]") ?: "[]")
+    var migrated = false
+    for (index in 0 until entries.length()) {
+      val entry = entries.getJSONObject(index)
+      val oldPortion = entry.remove("portion") as? JSONObject ?: continue
+      if (!entry.has("batch")) {
+        entry.put("batch", JSONObject().put("unit", oldPortion.getString("unit"))
+            .put("amount", oldPortion.getDouble("batch")))
+      }
+      migrated = true
+    }
+    if (migrated) preferences.edit().putString(KEY_SAVED_MEALS, entries.toString()).apply()
+    entries
+  }
+
+  private fun logSavedMeal(
+      meal: SavedMeal,
       updatedCatalog: JSONArray? = null,
+      updatedIngredients: String? = null,
   ): Boolean {
     val current = readState()
-    val calories = meals.sumOf { it.calories.toLong() }
-    val protein = meals.sumOf { it.proteinGrams.toLong() }
-    val carbs = meals.sumOf { it.carbsGrams.toLong() }
-    val fat = meals.sumOf { it.fatGrams.toLong() }
+    val calories = meal.calories.toLong()
+    val protein = meal.proteinGrams.toLong()
+    val carbs = meal.carbsGrams.toLong()
+    val fat = meal.fatGrams.toLong()
 
     if (calories + current.caloriesConsumedToday > Int.MAX_VALUE ||
         protein + current.totalProteinGrams > Int.MAX_VALUE ||
         carbs + current.totalCarbsGrams > Int.MAX_VALUE ||
         fat + current.totalFatGrams > Int.MAX_VALUE) return false
 
-    val meal = LastMealState(
+    val loggedMeal = LastMealState(
         timestamp = Instant.now().toString(),
-        mealName = name,
+        mealName = meal.name,
         calories = calories.toInt(),
         proteinGrams = protein.toInt(),
         carbsGrams = carbs.toInt(),
         fatGrams = fat.toInt(),
     )
-    val next = withLoggedMeal(current, meal)
+    val next = withLoggedMeal(current, loggedMeal)
     val state = if (current.analysisStatus == AnalysisStatus.ERROR) {
       next.copy(analysisStatus = AnalysisStatus.IDLE, analysisMessage = null)
     } else {
       next
     }
-    persistState(state, updatedCatalog)
+    persistState(state, updatedCatalog, updatedIngredients)
     return true
   }
 
@@ -426,7 +473,11 @@ class WidgetStateRepository(context: Context) {
           stepPanel = buildStepPanel(),
       )
 
-  private fun persistState(state: CalorieWidgetState, updatedCatalog: JSONArray? = null) {
+  private fun persistState(
+      state: CalorieWidgetState,
+      updatedCatalog: JSONArray? = null,
+      updatedIngredients: String? = null,
+  ) {
     preferences
         .edit()
         .putString(KEY_DATE, state.date)
@@ -442,6 +493,9 @@ class WidgetStateRepository(context: Context) {
         .apply {
           if (updatedCatalog != null) {
             putString(KEY_SAVED_MEALS, updatedCatalog.toString())
+          }
+          if (updatedIngredients != null) {
+            putString(KEY_VALIDATED_INGREDIENTS, updatedIngredients)
           }
           persistStoredWeightTenthsForDate(state.date, state.weightPanel.todayWeightTenths)
           if (state.analysisMessage.isNullOrBlank()) {
@@ -597,6 +651,7 @@ class WidgetStateRepository(context: Context) {
 
   companion object {
     private const val PREFERENCES_NAME = "sculpt_widget_state"
+    private const val KEY_VALIDATED_INGREDIENTS = "validated_ingredients"
     private const val KEY_SAVED_MEALS = "saved_manual_meals"
     private const val KEY_DATE = "date"
     private const val KEY_DAILY_CALORIE_TARGET = "daily_calorie_target"
